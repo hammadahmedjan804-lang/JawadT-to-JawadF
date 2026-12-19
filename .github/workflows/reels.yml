@@ -1,0 +1,70 @@
+name: TikTok to Reels
+# PUBLIC repo + GitHub-hosted runner (4 CPU). Sirf code public hai.
+# Sab secrets GitHub Secrets mein; page tokens Google Sheet mein; kuch bhi repo mein commit nahi hota.
+# NOTE: pull_request trigger kabhi mat daalna.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry_run = kuch post nahi | test = edit + FB upload, publish nahi | live = post"
+        type: choice
+        default: live
+        options: [dry_run, test, live]
+permissions:
+  contents: read
+concurrency:
+  group: tiktok-reels
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install ffmpeg + libGL (only if missing)
+        run: |
+          NEED=""
+          command -v ffmpeg >/dev/null || NEED="$NEED ffmpeg"
+          ldconfig -p | grep -q "libGL.so.1" || NEED="$NEED libgl1"
+          if [ -n "$NEED" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq $NEED
+          fi
+
+      - name: Cache whisper model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: whisper-small-v1
+
+      - run: pip install -r requirements.txt
+
+      - name: Run bot (edit hota hai isi runner par)
+        run: node reels-bot.mjs
+        env:
+          MODE: ${{ inputs.mode || 'live' }}
+          EDITOR_PYTHON: python
+          PREVIEW_DIR: ${{ runner.temp }}/previews
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          TIKWM_KEY: ${{ secrets.TIKWM_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
+      - name: Test preview (sirf test mode, 1 din baad khud delete)
+        if: ${{ inputs.mode == 'test' && always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview
+          path: ${{ runner.temp }}/previews
+          retention-days: 1
+          if-no-files-found: ignore
