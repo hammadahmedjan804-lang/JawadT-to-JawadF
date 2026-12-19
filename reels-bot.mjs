@@ -21,6 +21,7 @@ const CFG = {
   pubPolls: num('MAX_POLLS', 8), pubWaitSec: num('PUB_WAIT_SEC', 15),
   concurrency: num('CONCURRENCY', 3), fb: E.FB_VERSION || 'v26.0',
   python: E.EDITOR_PYTHON || 'python3',
+  aiLabel: String(E.AI_LABEL || 'auto').toLowerCase(),   // auto = AI lage to label | always = har video par | off = kabhi nahi
   previewDir: E.PREVIEW_DIR || path.join(os.homedir(), 'reel-previews'),
 };
 
@@ -133,6 +134,8 @@ async function fetchVideos(username) {
   if (!videos.length) throw new Error(err || 'Is profile se koi video nahi mili');
   return videos;
 }
+// TikTok caption mein AI ka zikr (hashtag / alfaz) = AI content ka ishara
+const AI_HINT = /#(ai\w*|sora\w*|veo3?|kling\w*|midjourney|runway\w*|deepfake)|\bai[- ]?(generated|video|art|image|voice|animation)\b|made (with|by) ai|(created|generated) (with|by) ai/i;
 // Pehle latest, warna sab se viral, phir us se kam viral
 function pickVideo(list, username, history) {
   const fails = {}, done = new Set();
@@ -154,6 +157,7 @@ function pickVideo(list, username, history) {
     if (!media) continue;
     const n = k => Number(v[k] || 0);
     vids.push({ key: 'tt_' + v.video_id, created, media, plays: n('play_count'),
+      aiHint: AI_HINT.test(String(v.title || '')) || !!(v.aigc_info?.created_by_ai || Number(v.aigc_info?.aigc_label_type) > 0 || v.created_by_ai === true || v.is_ai === true),
       url: `https://www.tiktok.com/@${username}/video/${v.video_id}`,
       score: n('play_count') + n('digg_count') * 2 + n('comment_count') * 3 + n('share_count') * 5 + n('collect_count') * 2,
       topic: String(v.title || '').replace(/#[\p{L}\p{N}_]+/gu, '').replace(/@[\w.]+/g, '').replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 160) });
@@ -214,14 +218,16 @@ Write ONE short, natural, clickable, searchable English title with exactly 2 rel
 Use only facts found in VIDEO CAPTION or SPOKEN WORDS. Never invent events, names, quotes, results or reactions. If both are empty, write a broad title for the page niche.
 After the title, on the same line, add exactly 6 unique hashtags: 4 from #reels #fyp #viralreels #reelsfb #foryoupage #reelsvideo #viralpost #trendingreels #trending, and 2 about this video's real topic.
 content_category is one of: BEAUTY_FASHION, BUSINESS, CARS_TRUCKS, COMEDY, CUTE_ANIMALS, ENTERTAINMENT, FAMILY, FOOD_HEALTH, HOME, LIFESTYLE, MUSIC, NEWS, POLITICS, SCIENCE, SPORTS, TECHNOLOGY, VIDEO_GAMING, OTHER.
-Return ONLY JSON: {"title": "...", "content_category": "..."}`;
-async function makeTitle(page, topic, transcript) {
+ai_generated: look at the attached video frames. true ONLY if the video is clearly photorealistic or realistic-looking content created or heavily altered with AI (AI-generated real-looking people, scenes or voices, deepfake-style edits). false for real camera footage, cartoons, animation, stickman, anime, illustrations, games, screen recordings or normal editing. If unsure, false.
+Return ONLY JSON: {"title": "...", "content_category": "...", "ai_generated": false}`;
+async function makeTitle(page, topic, transcript, frames = []) {
   let r = {};
-  try {
+  for (const fr of (frames.length ? [frames, []] : [[]])) try {
     const b = await ok('gemini', 'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent', {
       method: 'POST', retries: 4, timeout: 60000, headers: { 'x-goog-api-key': E.GEMINI_API_KEY, ...JSONH },
-      body: JSON.stringify({ contents: [{ parts: [{ text: prompt(page, topic, transcript) }] }] }) });
+      body: JSON.stringify({ contents: [{ parts: [{ text: prompt(page, topic, transcript) }, ...fr.map(d => ({ inline_data: { mime_type: 'image/jpeg', data: d } }))] }] }) });
     r = JSON.parse((String(b.candidates?.[0]?.content?.parts?.[0]?.text || '').match(/\{[\s\S]*\}/) || ['{}'])[0]);
+    break;
   } catch { log('Gemini fail, simple title use hoga'); }
   const re = /#[\p{L}\p{N}_]+/gu;
   const title = String(r.title || '');
@@ -233,7 +239,8 @@ async function makeTitle(page, topic, transcript) {
   const clean = title.replace(re, '').replace(/\s+/g, ' ').trim() || topic || String(transcript || '').split(' ').slice(0, 10).join(' ') || (page + ' Moments');
   const cats = ['BEAUTY_FASHION', 'BUSINESS', 'CARS_TRUCKS', 'COMEDY', 'CUTE_ANIMALS', 'ENTERTAINMENT', 'FAMILY', 'FOOD_HEALTH', 'HOME', 'LIFESTYLE', 'MUSIC', 'NEWS', 'POLITICS', 'SCIENCE', 'SPORTS', 'TECHNOLOGY', 'VIDEO_GAMING', 'OTHER'];
   const cat = String(r.content_category || '').toUpperCase();
-  return { title: clean, description: clean + ' ' + tags.join(' '), category: cats.includes(cat) ? cat : 'ENTERTAINMENT' };
+  return { title: clean, description: clean + ' ' + tags.join(' '), category: cats.includes(cat) ? cat : 'ENTERTAINMENT',
+    ai: r.ai_generated === true || String(r.ai_generated).toLowerCase() === 'true' };
 }
 
 // ---------- Facebook
@@ -262,7 +269,8 @@ async function pipeline(a, c, video, end) {
   if (test) return end('TEST_OK', 'Test passed, NOT published. Edited video runner machine par: ' + (res.preview || '(preview save nahi hua)'));
 
   // 3) Title
-  const t = await makeTitle(a.page_name, video.topic, res.transcript);
+  const t = await makeTitle(a.page_name, video.topic, res.transcript, Array.isArray(res.frames) ? res.frames : []);
+  const ai = CFG.aiLabel === 'always' || (CFG.aiLabel !== 'off' && (video.aiHint || t.ai));
   c.title = t.title; c.category = t.category;
 
   // 4) Copyright check
@@ -287,8 +295,17 @@ async function pipeline(a, c, video, end) {
     facebook_video_id: c.fbId, result: 'PUBLISHING', result_message: 'Agar ye yahin atki ho to Facebook page check karein',
     selection_reason: c.reason, title: c.title, content_category: c.category, copyright_check_status: c.cc, matches_found: c.matches,
     tiktok_video_id: c.key, tiktok_video_url: c.url });
-  const p = await http(fb(`${a.page_id}/video_reels`, { access_token: a.page_access_token, video_id: c.fbId, upload_phase: 'finish',
-    video_state: 'PUBLISHED', title: t.title, description: t.description, content_category: t.category }), { method: 'POST', timeout: 60000 });
+  const fq = { access_token: a.page_access_token, video_id: c.fbId, upload_phase: 'finish',
+    video_state: 'PUBLISHED', title: t.title, description: t.description, content_category: t.category };
+  if (ai) fq.is_ai_generated = 'true';   // Facebook ka "AI info" label (Graph API: is_ai_generated)
+  const sendFinish = q => http(fb(`${a.page_id}/video_reels`, q), { method: 'POST', timeout: 60000 });
+  let p = await sendFinish(fq), aiNote = ai ? ' (AI label laga)' : '';
+  if (ai && (p.status >= 400 || p.body?.success === false) && /is_ai_generated/i.test(short(p.body))) {
+    delete fq.is_ai_generated;   // Facebook ne ye field qabool nahi kiya: video label ke baghair hi jaye, post na ruke
+    aiNote = ' (AI label NAHI laga: Facebook ne is_ai_generated qabool nahi kiya)';
+    p = await sendFinish(fq);
+  }
+  c.ai = ai && aiNote.startsWith(' (AI label laga');
   if (p.status >= 400 || p.body?.success === false) return end('FAILED', 'Publish failed: ' + short(p.body), true);
 
   // 6) Publish status
@@ -297,15 +314,15 @@ async function pipeline(a, c, video, end) {
     let st = {};
     try { st = (await http(fb(c.fbId, { fields: 'status', access_token: a.page_access_token }))).body?.status || {}; } catch { /* agli koshish */ }
     const proc = lc(st.processing_phase?.status), pub = lc(st.publishing_phase?.status);
-    if (lc(st.publishing_phase?.publish_status) === 'published' || (proc === 'complete' && pub === 'complete')) return end('PUBLISHED', 'Published successfully');
+    if (lc(st.publishing_phase?.publish_status) === 'published' || (proc === 'complete' && pub === 'complete')) return end('PUBLISHED', 'Published successfully' + aiNote);
     if (['error', 'expired'].includes(lc(st.video_status)) || proc === 'error' || pub === 'error')
       return end('FAILED', 'Facebook processing error', true);
   }
-  return end('PUBLISHED_UNVERIFIED', 'Still processing; counted as posted to avoid duplicates', true);
+  return end('PUBLISHED_UNVERIFIED', 'Still processing; counted as posted to avoid duplicates' + aiNote, true);
 }
 
 async function runAccount(a, history, n) {
-  const c = { key: '', url: '', reason: '', title: '', category: '', fbId: '', cc: '', matches: '', row: 0 };
+  const c = { key: '', url: '', reason: '', title: '', category: '', fbId: '', cc: '', matches: '', row: 0, ai: false };
   let result = 'ERROR', msg = '', hist = false;
   const end = (r, m, h = false) => { result = r; msg = m; hist = h; };
   try {
@@ -319,7 +336,7 @@ async function runAccount(a, history, n) {
     }
   } catch (e) { end(e.result || 'ERROR', e.message); }
 
-  log(`Account #${n}: ${result}`);
+  log(`Account #${n}: ${result}${c.ai ? ' (AI label)' : ''}`);
   if (['FAILED', 'ERROR', 'TOKEN_INVALID'].includes(result)) problems++;
   try {
     const fields = { result, result_message: short(msg), facebook_video_id: c.fbId, copyright_check_status: c.cc, matches_found: c.matches };
